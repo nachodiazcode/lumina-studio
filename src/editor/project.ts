@@ -1,6 +1,7 @@
 // Guardar / abrir proyectos con capas: autoguardado en IndexedDB y archivo .lumina.
 import { sanitizeAdjustments, type Adjustments } from "./adjustments";
 import { Doc, Layer, createCanvas, ctx2d, type BlendMode } from "./doc";
+import { sanitizePaths, type VecPath } from "./paths";
 
 interface LayerData {
   uid?: string;
@@ -13,6 +14,7 @@ interface LayerData {
   adj: Adjustments;
   adjEnabled: boolean;
   image: Blob;
+  paths?: VecPath[];
 }
 
 export interface ProjectData {
@@ -46,6 +48,7 @@ export async function serialize(doc: Doc): Promise<ProjectData> {
     layers.push({
       uid: l.uid, name: l.name, x: l.x, y: l.y, visible: l.visible, opacity: l.opacity,
       blend: l.blend, adj: { ...l.adj }, adjEnabled: l.adjEnabled, image: await layerBlob(l),
+      paths: l.paths,
     });
   }
   return {
@@ -70,6 +73,8 @@ export async function deserialize(data: ProjectData, composite: HTMLCanvasElemen
       adj: sanitizeAdjustments(ld.adj ?? {}), adjEnabled: ld.adjEnabled ?? true,
     });
     if (typeof ld.uid === "string" && /^[a-f0-9]{16}$/.test(ld.uid)) l.uid = ld.uid;
+    const paths = sanitizePaths(ld.paths);
+    if (paths) l.paths = paths;
     doc.layers.push(l);
   }
   doc.activeId = (doc.layers[data.activeIndex] ?? doc.layers[doc.layers.length - 1]).id;

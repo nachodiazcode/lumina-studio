@@ -23,6 +23,23 @@ import { deserialize, fromFile, loadAutosave, saveAutosave, serialize, toFile } 
 import { depthBlur, removeBackground, subjectMask } from "./ai/local";
 import { askAssistant, type AiAction, type ChatTurn } from "./ai/assistant";
 import { Collab, PEER_COLORS, ROOM_RE, newRoomId, type CollabHost } from "./collab/collab";
+import {
+  initPen,
+  penApplyStyle,
+  penBusy,
+  penCancel,
+  penClose,
+  penConsumeUndo,
+  penDeleteSelection,
+  penDraw,
+  penFinish,
+  penIsBuilding,
+  penPointerDown,
+  penPointerMove,
+  penPointerUp,
+  penReset,
+} from "./editor/pen";
+import { brushPressure, coalesced, isEraserTip, isGhostMouse, isPalmTouch, noteTablet, tabletActive } from "./editor/stylus";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -39,7 +56,7 @@ const MAX_SIDE = 4096;
 // ---------------------------------------------------------------------------
 // Estado
 
-type ToolId = "move" | "marquee" | "crop" | "brush" | "eraser" | "clone" | "fill" | "text" | "eyedropper" | "hand";
+type ToolId = "move" | "marquee" | "crop" | "brush" | "pen" | "eraser" | "clone" | "fill" | "text" | "eyedropper" | "hand";
 
 let doc: Doc | null = null;
 let zoom = 1;
@@ -70,13 +87,20 @@ const opts = {
   font: "Inter, system-ui, sans-serif",
   fontSize: 72,
   bold: true,
+  penWidth: 6,
+  penFill: false,
+  smoothing: 0,
 };
+let smoothingTouched = false;
+let tabletAnnounced = false;
+let smoothCursor: { x: number; y: number } | null = null;
 
 const TOOLS: { id: ToolId; label: string; key: string; icon: string }[] = [
   { id: "move", label: "Mover", key: "V", icon: '<path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/>' },
   { id: "marquee", label: "Marco rectangular", key: "M", icon: '<rect x="4" y="4" width="16" height="16" stroke-dasharray="3 3"/>' },
   { id: "crop", label: "Recortar", key: "C", icon: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>' },
   { id: "brush", label: "Pincel", key: "B", icon: '<path d="M18.4 2.6a2 2 0 0 1 3 3L12 15l-3-3z"/><path d="M9 12c-2 0-4 1.5-4 4 0 1.5-1 3-3 3 2 2 5 3 8 1 2-1.3 2-3.5 2-5"/>' },
+  { id: "pen", label: "Pluma", key: "P", icon: '<path d="M12 19 19 12 22 15 15 22 12 19z"/><path d="M18 13 16.5 5.5 2 2l3.5 14.5L13 18l5-5z"/><path d="m2 2 7.6 7.6"/><circle cx="11" cy="11" r="2"/>' },
   { id: "eraser", label: "Borrador", key: "E", icon: '<path d="m7 21-4.3-4.3a1 1 0 0 1 0-1.4l10-10a1 1 0 0 1 1.4 0l5.6 5.6a1 1 0 0 1 0 1.4L13 19"/><path d="M22 21H7"/><path d="m5 11 9 9"/>' },
   { id: "clone", label: "Tampón de clonar (Alt+clic = origen)", key: "S", icon: '<path d="M5 22h14"/><path d="M19.3 14.6c0-1.6-1.3-2.6-2.8-2.6H7.5C6 12 4.7 13 4.7 14.6V18h14.6z"/><path d="M15 12V8.5a3 3 0 1 0-6 0V12"/>' },
   { id: "fill", label: "Bote de pintura", key: "G", icon: '<path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11z"/><path d="m5 2 5 5"/><path d="M2 13h15"/><path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4z"/>' },
@@ -334,6 +358,8 @@ function drawOverlay() {
     octx.stroke();
   }
 
+  if (tool === "pen") penDraw(octx);
+
   collab?.drawOverlay(octx, toScreen, zoom);
 }
 
@@ -345,6 +371,7 @@ setInterval(() => {
 // Documento
 
 function setDoc(d: Doc, label: string, fromRemote = false) {
+  penReset();
   transform = null;
   setCompare(false);
   doc = d;
@@ -448,6 +475,7 @@ function commit(label: string) {
 
 /** Tras deshacer, rehacer o saltar en el historial. */
 function afterHistoryJump(label: string) {
+  penReset();
   refreshAll();
   scheduleAutosave();
   collab?.localChange(label);
@@ -459,7 +487,7 @@ function scheduleAutosave() {
   clearTimeout(autosaveTimer);
   autosaveTimer = window.setTimeout(async () => {
     if (!doc) return;
-    if (stroke || drag || transform || busy) return scheduleAutosave();
+    if (stroke || drag || transform || busy || penBusy()) return scheduleAutosave();
     try {
       await saveAutosave(await serialize(doc));
       $("#st-msg").textContent = `Guardado automáticamente · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
@@ -499,6 +527,7 @@ const confirmReplace = () =>
 // Transformación libre
 
 function startTransform() {
+  if (tool === "pen") penFinish(true);
   const d = requireDoc();
   const l = d?.active;
   if (!d || !l || transform) return;
@@ -512,7 +541,9 @@ function startTransform() {
 
 function applyTransform() {
   if (!transform) return;
+  const layer = doc?.active;
   const changed = transform.apply();
+  if (changed && layer) layer.paths = undefined;
   transform = null;
   renderOptions();
   updateCursor();
@@ -588,14 +619,22 @@ function updateStatus() {
 function renderToolbar() {
   const tb = $("#toolbar");
   tb.innerHTML = "";
-  TOOLS.forEach((t, i) => {
-    if (i === 3 || i === 7) tb.insertAdjacentHTML("beforeend", '<div class="tool-sep"></div>');
+  const groups: ToolId[][] = [
+    ["move", "marquee", "crop"],
+    ["brush", "pen", "eraser", "clone", "fill"],
+    ["text", "eyedropper", "hand"],
+  ];
+  groups.forEach((ids, gi) => {
+    if (gi) tb.insertAdjacentHTML("beforeend", '<div class="tool-sep"></div>');
+    for (const id of ids) {
+      const t = TOOLS.find((x) => x.id === id)!;
     const b = document.createElement("button");
     b.className = `tool${t.id === tool ? " active" : ""}`;
     b.title = `${t.label} (${t.key})`;
     b.innerHTML = `<svg viewBox="0 0 24 24">${t.icon}</svg>`;
     b.onclick = () => setTool(t.id);
     tb.append(b);
+    }
   });
   tb.insertAdjacentHTML(
     "beforeend",
@@ -607,6 +646,8 @@ function renderToolbar() {
   );
   $<HTMLInputElement>("#c-primary").oninput = (e) => setColors((e.target as HTMLInputElement).value, secondary, false);
   $<HTMLInputElement>("#c-secondary").oninput = (e) => setColors(primary, (e.target as HTMLInputElement).value, false);
+  $<HTMLInputElement>("#c-primary").addEventListener("change", () => { if (tool === "pen") penApplyStyle(true); });
+  $<HTMLInputElement>("#c-secondary").addEventListener("change", () => { if (tool === "pen") penApplyStyle(true); });
   $("#swap-colors").onclick = () => setColors(secondary, primary);
 }
 
@@ -619,10 +660,11 @@ function setColors(p: string, s: string, rerender = true) {
     ($(".swatch.secondary") as HTMLElement).style.background = s;
   }
   if (!textEditor.hidden) textEditor.style.color = primary;
+  if (tool === "pen") penApplyStyle(rerender);
 }
 
 const CURSORS: Record<ToolId, string> = {
-  move: "move", marquee: "crosshair", crop: "crosshair", brush: "none", eraser: "none", clone: "none", // el overlay dibuja el pincel
+  move: "move", marquee: "crosshair", crop: "crosshair", brush: "none", pen: "crosshair", eraser: "none", clone: "none", // el overlay dibuja el pincel
 
   fill: "crosshair", text: "text", eyedropper: "crosshair", hand: "grab",
 };
@@ -630,6 +672,7 @@ const CURSORS: Record<ToolId, string> = {
 function setTool(t: ToolId) {
   if (!textEditor.hidden) commitText();
   if (transform) applyTransform();
+  if (tool === "pen") penFinish(true);
   if (tool === "crop" && t !== "crop") { cropRect = null; }
   tool = t;
   renderToolbar();
@@ -679,16 +722,23 @@ function renderOptions() {
     return;
   }
   const t = TOOLS.find((x) => x.id === tool)!;
-  const range = (key: "size" | "hardness" | "opacity" | "tolerance" | "fontSize", label: string, min: number, max: number, unit = "") =>
+  const range = (key: "size" | "hardness" | "opacity" | "tolerance" | "fontSize" | "penWidth" | "smoothing", label: string, min: number, max: number, unit = "") =>
     `<label class="opt">${label} <input type="range" data-opt="${key}" min="${min}" max="${max}" value="${opts[key]}"><b data-out="${key}">${opts[key]}${unit}</b></label>`;
   let html = `<span class="opt"><b>${t.label.split(" (")[0]}</b></span>`;
   switch (tool) {
     case "brush":
     case "eraser":
     case "clone":
-      html += range("size", "Tamaño", 1, 500, "px") + range("hardness", "Dureza", 0, 100, "%") + range("opacity", "Opacidad", 1, 100, "%");
+      html += range("size", "Tamaño", 1, 500, "px") + range("hardness", "Dureza", 0, 100, "%") + range("opacity", "Opacidad", 1, 100, "%") + range("smoothing", "Suavizado", 0, 100, "%");
       if (tool === "clone") html += `<span class="hint">Alt + clic para fijar el origen</span>`;
-      else html += `<span class="hint">[ ] cambia el tamaño</span>`;
+      else html += `<span class="hint">[ ] tamaño · la presión del lápiz cambia el grosor · botón lateral: borrar</span>`;
+      break;
+    case "pen":
+      html += range("penWidth", "Trazo", 1, 200, "px") +
+        `<label class="opt"><input type="checkbox" data-opt="penFill" ${opts.penFill ? "checked" : ""}> Relleno</label>` +
+        `<button class="btn" data-cmd="pen-close">Cerrar</button>` +
+        `<button class="btn" data-cmd="pen-delete">Quitar punto</button>` +
+        `<span class="hint">Clic: esquina · arrastrar: curva · ⌥ rompe el asa · ⇧ 45° · clic en el inicio cierra · Enter confirma · Esc cancela · ⌘ arrastra el trazado</span>`;
       break;
     case "fill":
       html += range("tolerance", "Tolerancia", 0, 255) + range("opacity", "Opacidad", 1, 100, "%") +
@@ -732,9 +782,17 @@ function renderOptions() {
       else if (input instanceof HTMLSelectElement) (opts as any)[key] = input.value;
       else (opts as any)[key] = Number(input.value);
       const out = el.querySelector(`[data-out="${key}"]`);
-      if (out) out.textContent = `${opts[key]}${key === "size" || key === "fontSize" ? "px" : key === "tolerance" ? "" : "%"}`;
+      if (out) {
+        const unit = key === "size" || key === "fontSize" || key === "penWidth" ? "px" : key === "tolerance" ? "" : "%";
+        out.textContent = `${opts[key]}${unit}`;
+      }
+      if (key === "smoothing") smoothingTouched = true;
+      if (tool === "pen" && (key === "penWidth" || key === "penFill")) penApplyStyle(false);
       if (!textEditor.hidden) styleTextEditor();
       drawOverlay();
+    });
+    input.addEventListener("change", () => {
+      if (tool === "pen" && (input.dataset.opt === "penWidth" || input.dataset.opt === "penFill")) penApplyStyle(true);
     });
   });
 }
@@ -748,6 +806,9 @@ interface Stroke {
   ctx: CanvasRenderingContext2D;
   mode: "brush" | "eraser" | "clone";
   last: { x: number; y: number };
+  pressure: number;
+  /** Último punto real del lápiz, antes del suavizado. */
+  raw: { x: number; y: number };
   source?: HTMLCanvasElement;
 }
 let stroke: Stroke | null = null;
@@ -771,12 +832,48 @@ function liveStroke(l: Layer): HTMLCanvasElement | null {
   return scratch;
 }
 
-function beginStroke(p: { x: number; y: number }, pressure: number) {
+/** El suavizado va un poco por detrás del lápiz para quitar el temblor de la Bamboo. */
+function stabilized(p: { x: number; y: number }) {
+  const amount = opts.smoothing / 100;
+  if (amount <= 0 || !smoothCursor) {
+    smoothCursor = { x: p.x, y: p.y };
+    return { x: p.x, y: p.y };
+  }
+  const follow = 1 - Math.min(0.9, amount * 0.85);
+  smoothCursor = {
+    x: smoothCursor.x + (p.x - smoothCursor.x) * follow,
+    y: smoothCursor.y + (p.y - smoothCursor.y) * follow,
+  };
+  return { x: smoothCursor.x, y: smoothCursor.y };
+}
+
+function announceTablet(e: PointerEvent) {
+  noteTablet(e);
+  if (tabletAnnounced || !tabletActive()) return;
+  tabletAnnounced = true;
+  if (!smoothingTouched && opts.smoothing === 0) opts.smoothing = 28;
+  toast("Tableta detectada. El pincel usa la presión; el botón lateral del lápiz borra y el central desplaza.");
+  if (tool === "brush" || tool === "eraser" || tool === "clone") renderOptions();
+}
+
+function showStylus(e: PointerEvent) {
+  const el = $("#st-pen");
+  const penLike = e.pointerType === "pen" || (tabletActive() && e.pointerType === "mouse" && e.pressure > 0 && Math.abs(e.pressure - 0.5) > 0.04);
+  if (!penLike) {
+    if (e.pointerType === "mouse" && !stroke) el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const pct = e.pressure > 0 ? Math.round(Math.min(1, e.pressure) * 100) : 0;
+  el.textContent = pct > 0 ? `Lápiz ${pct}%` : "Lápiz";
+}
+
+function beginStroke(p: { x: number; y: number }, pressure: number, modeOverride?: Stroke["mode"]) {
   const d = doc!;
   const layer = d.active;
   if (!layer) return;
   if (!layer.visible) { toast("La capa activa está oculta"); return; }
-  const mode = tool as Stroke["mode"];
+  const mode = modeOverride ?? (tool as Stroke["mode"]);
   if (mode === "clone") {
     if (!cloneSource) { toast("Alt + clic para fijar el origen del tampón"); return; }
     if (!cloneOffset) cloneOffset = { x: cloneSource.x - p.x, y: cloneSource.y - p.y };
@@ -790,8 +887,11 @@ function beginStroke(p: { x: number; y: number }, pressure: number) {
   stroke = {
     layer, canvas: c, ctx, mode,
     last: { x: p.x - layer.x, y: p.y - layer.y },
+    pressure,
+    raw: p,
     source: mode === "clone" ? cloneCanvas(layer.canvas) : undefined,
   };
+  smoothCursor = { x: p.x, y: p.y };
   dab(stroke.last.x, stroke.last.y, pressure);
   requestRender(true);
   collab?.strokePoint(mode, primary, opts.size, p);
@@ -799,7 +899,7 @@ function beginStroke(p: { x: number; y: number }, pressure: number) {
 
 function dab(x: number, y: number, pressure: number) {
   if (!stroke) return;
-  const size = Math.max(1, opts.size * pressure);
+  const size = Math.max(0.6, opts.size * pressure);
   const r = size / 2;
   const d = Math.ceil(size) + 2;
   if (dabCanvas.width !== d) { dabCanvas.width = d; dabCanvas.height = d; }
@@ -831,21 +931,27 @@ function continueStroke(p: { x: number; y: number }, pressure: number) {
   const y = p.y - stroke.layer.y;
   const { last } = stroke;
   const dist = Math.hypot(x - last.x, y - last.y);
-  const step = Math.max(1, opts.size * pressure * 0.12);
-  if (dist < step) return;
-  const n = Math.floor(dist / step);
+  // El paso no depende de la presión: si no, un toque leve abre huecos en el trazo.
+  const step = Math.max(0.75, opts.size * 0.07);
+  if (dist < step * 0.35) return;
+  const n = Math.max(1, Math.floor(dist / step));
+  const from = stroke.pressure;
   for (let i = 1; i <= n; i++) {
-    const t = (i * step) / dist;
-    dab(last.x + (x - last.x) * t, last.y + (y - last.y) * t, pressure);
+    const t = i / n;
+    dab(last.x + (x - last.x) * t, last.y + (y - last.y) * t, from + (pressure - from) * t);
   }
-  const t = (n * step) / dist;
-  stroke.last = { x: last.x + (x - last.x) * t, y: last.y + (y - last.y) * t };
+  stroke.last = { x, y };
+  stroke.pressure = pressure;
   requestRender(true);
   collab?.strokePoint(stroke.mode, primary, opts.size, p);
 }
 
 function endStroke() {
   if (!stroke) return;
+  if (opts.smoothing > 0 && stroke.raw) {
+    const target = stroke.raw;
+    for (let i = 0; i < 5; i++) continueStroke(stabilized(target), stroke.pressure);
+  }
   const { layer, canvas, mode } = stroke;
   const ctx = layer.ctx;
   ctx.globalAlpha = opts.opacity / 100;
@@ -853,8 +959,12 @@ function endStroke() {
   ctx.drawImage(canvas, 0, 0);
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = "source-over";
+  // Pintar encima funde el trazado vectorial en píxeles: si no, el siguiente
+  // retoque de la pluma borraría esta pincelada al redibujar desde las curvas.
+  layer.paths = undefined;
   layer.touch();
   stroke = null;
+  smoothCursor = null;
   collab?.strokeEnd();
   commit({ brush: "Pincel", eraser: "Borrador", clone: "Tampón de clonar" }[mode]);
 }
@@ -928,6 +1038,7 @@ function floodFill(p: { x: number; y: number }) {
     px[j + 3] = oa * 255;
   }
   layer.ctx.putImageData(img, 0, 0);
+  layer.paths = undefined;
   layer.touch();
   commit("Bote de pintura");
 }
@@ -1035,20 +1146,144 @@ function transformHit(e: { clientX: number; clientY: number }) {
   );
 }
 
-viewport.addEventListener("pointerdown", (e) => {
-  if (e.target !== viewport && e.target !== overlay && !stage.contains(e.target as Node)) return;
+let activePointer: number | null = null;
+let activePointerType = "";
+/** Chrome manda pointerrawupdate además de pointermove. Firefox (donde se usa la Bamboo) no. */
+let sawRawPen = false;
+
+function onCanvasPointer(e: PointerEvent) {
+  return e.target === viewport || e.target === overlay || stage.contains(e.target as Node);
+}
+
+function dropStroke() {
+  if (!stroke) return;
+  stroke = null;
+  smoothCursor = null;
+  requestRender();
+}
+
+function paintStroke(e: PointerEvent) {
+  if (!stroke || (activePointer !== null && e.pointerId !== activePointer)) return;
+  for (const ev of coalesced(e)) {
+    noteTablet(ev);
+    const raw = toDoc(ev);
+    stroke.raw = raw;
+    continueStroke(stabilized(raw), brushPressure(ev));
+  }
+}
+
+function onPointerMove(e: PointerEvent) {
   if (!doc) return;
+  if (sawRawPen && e.pointerType === "pen" && e.type === "pointermove") return;
+  if (isGhostMouse(e)) return;
+  if (isPalmTouch(e) && !touches.has(e.pointerId)) return;
+  if (activePointer !== null && e.pointerId !== activePointer && (stroke || drag || penBusy())) return;
+
+  if (e.pointerType === "pen" || e.pointerType === "mouse") announceTablet(e);
+  showStylus(e);
+  const p = toDoc(e);
+  pointerDoc = p;
+  $("#st-pos").textContent = `${Math.round(p.x)}, ${Math.round(p.y)}`;
+  if (e.pointerType !== "touch") collab?.setCursor(p);
+
+  if (touches.has(e.pointerId)) {
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && touches.size === 2) {
+      const now = pinchInfo();
+      panX += now.cx - pinch.cx;
+      panY += now.cy - pinch.cy;
+      if (pinch.dist > 0) zoomAt(now.dist / pinch.dist, now.cx, now.cy);
+      else applyView();
+      pinch = now;
+      return;
+    }
+  }
+
+  if (transform && !drag) {
+    updateCursor(e);
+    return;
+  }
+
+  if (stroke) { paintStroke(e); return; }
+
+  if (tool === "pen" && !drag) {
+    penPointerMove(p, { shift: e.shiftKey, alt: e.altKey });
+    return;
+  }
+  if (!drag) { drawOverlay(); return; }
+
+  switch (drag.kind) {
+    case "pan":
+      panX = drag.px + (e.clientX - drag.sx);
+      panY = drag.py + (e.clientY - drag.sy);
+      applyView();
+      break;
+    case "move":
+      drag.layer.x = Math.round(drag.lx + p.x - drag.sx);
+      drag.layer.y = Math.round(drag.ly + p.y - drag.sy);
+      requestRender();
+      break;
+    case "transform":
+      transform?.update(p, { shift: e.shiftKey, alt: e.altKey });
+      syncTransformOptions();
+      requestRender(true);
+      break;
+    case "rectmove": {
+      const r = { ...drag.rect, x: Math.round(drag.rect.x + p.x - drag.sx), y: Math.round(drag.rect.y + p.y - drag.sy) };
+      if (drag.target === "selection") doc.selection = r; else cropRect = r;
+      drawOverlay();
+      break;
+    }
+    case "rect": {
+      let w = p.x - drag.sx;
+      let h = p.y - drag.sy;
+      if (e.shiftKey) { const m = Math.max(Math.abs(w), Math.abs(h)); w = Math.sign(w) * m; h = Math.sign(h) * m; }
+      const r = { x: drag.sx, y: drag.sy, w, h };
+      if (drag.target === "selection") doc.selection = r; else cropRect = r;
+      drawOverlay();
+      break;
+    }
+  }
+}
+
+viewport.addEventListener("pointerdown", (e) => {
+  if (!onCanvasPointer(e)) return;
+  if (!doc) return;
+  if (isPalmTouch(e)) return;
+  if (isGhostMouse(e)) return;
+  if (e.pointerType !== "mouse") e.preventDefault();
+
+  if (activePointer !== null && e.pointerId !== activePointer) {
+    // El driver de la Bamboo a veces manda el clic de ratón un instante antes que el lápiz.
+    if (e.pointerType === "pen" && activePointerType === "mouse" && (stroke || drag)) {
+      dropStroke();
+      drag = null;
+      activePointer = null;
+    } else if (e.pointerType === "touch") {
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size === 2) {
+        dropStroke();
+        drag = null;
+        pinch = pinchInfo();
+      }
+      return;
+    } else return;
+  }
+
   if (!textEditor.hidden) { commitText(); return; }
   closeMenus();
-  viewport.setPointerCapture(e.pointerId);
+  announceTablet(e);
+  showStylus(e);
+  try { viewport.setPointerCapture(e.pointerId); } catch { /* el puntero ya se soltó */ }
+  activePointer = e.pointerId;
+  activePointerType = e.pointerType;
   const p = toDoc(e);
   pointerDoc = p;
 
   if (e.pointerType === "touch") {
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (touches.size === 2) {
-      // Segundo dedo: cancelar lo que hacía el primero y empezar a pellizcar.
-      if (stroke) { stroke = null; requestRender(); }
+      dropStroke();
       drag = null;
       pinch = pinchInfo();
       return;
@@ -1061,8 +1296,13 @@ viewport.addEventListener("pointerdown", (e) => {
     viewport.style.cursor = "grabbing";
     return;
   }
+  // Botón lateral (clic derecho) o punta de borrar: borra, sin menú contextual.
+  if (e.button === 2 || isEraserTip(e)) {
+    if (tool === "brush" || tool === "eraser") beginStroke(p, brushPressure(e), "eraser");
+    return;
+  }
   if (e.button !== 0) return;
-  const pressure = e.pointerType === "pen" ? Math.max(0.1, e.pressure) : 1;
+  const pressure = brushPressure(e);
 
   if (transform) {
     const handle = transformHit(e);
@@ -1110,6 +1350,9 @@ viewport.addEventListener("pointerdown", (e) => {
     case "eraser":
       beginStroke(p, pressure);
       break;
+    case "pen":
+      penPointerDown(p, { shift: e.shiftKey, alt: e.altKey, meta: e.metaKey || e.ctrlKey, detail: e.detail });
+      break;
     case "fill":
       floodFill(p);
       break;
@@ -1125,82 +1368,30 @@ viewport.addEventListener("pointerdown", (e) => {
       openTextEditor(p);
       break;
   }
-});
+}, { passive: false });
 
-viewport.addEventListener("pointermove", (e) => {
-  if (!doc) return;
-  const p = toDoc(e);
-  pointerDoc = p;
-  $("#st-pos").textContent = `${Math.round(p.x)}, ${Math.round(p.y)}`;
-  if (e.pointerType !== "touch") collab?.setCursor(p);
-
-  if (touches.has(e.pointerId)) {
-    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pinch && touches.size === 2) {
-      const now = pinchInfo();
-      panX += now.cx - pinch.cx;
-      panY += now.cy - pinch.cy;
-      if (pinch.dist > 0) zoomAt(now.dist / pinch.dist, now.cx, now.cy);
-      else applyView();
-      pinch = now;
-      return;
-    }
-  }
-
-  if (transform && !drag) {
-    updateCursor(e);
-    return;
-  }
-
-  if (stroke) {
-    const events = (e as any).getCoalescedEvents?.() as PointerEvent[] | undefined;
-    for (const ev of events?.length ? events : [e]) {
-      const pressure = ev.pointerType === "pen" ? Math.max(0.1, ev.pressure) : 1;
-      continueStroke(toDoc(ev), pressure);
-    }
-    return;
-  }
-  if (!drag) { drawOverlay(); return; }
-
-  switch (drag.kind) {
-    case "pan":
-      panX = drag.px + (e.clientX - drag.sx);
-      panY = drag.py + (e.clientY - drag.sy);
-      applyView();
-      break;
-    case "move":
-      drag.layer.x = Math.round(drag.lx + p.x - drag.sx);
-      drag.layer.y = Math.round(drag.ly + p.y - drag.sy);
-      requestRender();
-      break;
-    case "transform":
-      transform?.update(p, { shift: e.shiftKey, alt: e.altKey });
-      syncTransformOptions();
-      requestRender(true);
-      break;
-    case "rectmove": {
-      const r = { ...drag.rect, x: Math.round(drag.rect.x + p.x - drag.sx), y: Math.round(drag.rect.y + p.y - drag.sy) };
-      if (drag.target === "selection") doc.selection = r; else cropRect = r;
-      drawOverlay();
-      break;
-    }
-    case "rect": {
-      let w = p.x - drag.sx;
-      let h = p.y - drag.sy;
-      if (e.shiftKey) { const m = Math.max(Math.abs(w), Math.abs(h)); w = Math.sign(w) * m; h = Math.sign(h) * m; }
-      const r = { x: drag.sx, y: drag.sy, w, h };
-      if (drag.target === "selection") doc.selection = r; else cropRect = r;
-      drawOverlay();
-      break;
-    }
-  }
+viewport.addEventListener("pointermove", onPointerMove);
+viewport.addEventListener("pointerrawupdate", (e) => {
+  const ev = e as PointerEvent;
+  if (ev.pointerType !== "pen") return;
+  sawRawPen = true;
+  onPointerMove(ev);
 });
 
 function endPointer(e?: PointerEvent) {
+  if (e && isGhostMouse(e)) return;
+  if (e && activePointer !== null && e.pointerId !== activePointer) {
+    if (touches.has(e.pointerId)) {
+      touches.delete(e.pointerId);
+      if (pinch && touches.size < 2) pinch = null;
+    }
+    return;
+  }
   if (e && touches.has(e.pointerId)) {
     touches.delete(e.pointerId);
-    if (pinch) { if (touches.size < 2) pinch = null; return; }
+    if (pinch) { if (touches.size < 2) pinch = null; activePointer = null; return; }
   }
+  if (e && tool === "pen") penPointerUp();
   if (stroke) endStroke();
   if (drag?.kind === "transform") { transform?.end(); requestRender(); }
   if (drag && doc) {
@@ -1217,6 +1408,8 @@ function endPointer(e?: PointerEvent) {
     }
   }
   drag = null;
+  activePointer = null;
+  activePointerType = "";
   updateCursor(e);
   drawOverlay();
 }
@@ -1224,8 +1417,13 @@ viewport.addEventListener("pointerup", endPointer);
 viewport.addEventListener("pointercancel", endPointer);
 viewport.addEventListener("pointerleave", () => {
   collab?.setCursor(null);
-  if (!drag && !stroke) { pointerDoc = null; drawOverlay(); }
+  if (!drag && !stroke && !penBusy()) {
+    pointerDoc = null;
+    $("#st-pen").hidden = true;
+    drawOverlay();
+  }
 });
+viewport.addEventListener("contextmenu", (e) => e.preventDefault());
 
 viewport.addEventListener("wheel", (e) => {
   if (!doc) return;
@@ -1233,9 +1431,10 @@ viewport.addEventListener("wheel", (e) => {
   const r = viewport.getBoundingClientRect();
   if (e.ctrlKey || e.metaKey) zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX - r.left, e.clientY - r.top);
   else { panX -= e.deltaX; panY -= e.deltaY; applyView(); }
-  // El círculo del pincel debe seguir bajo el puntero al hacer zoom o desplazar.
+  // El círculo del pincel (y la goma de la pluma) deben seguir bajo el puntero.
   pointerDoc = toDoc(e);
-  drawOverlay();
+  if (tool === "pen") penPointerMove(pointerDoc, { shift: e.shiftKey, alt: e.altKey });
+  else drawOverlay();
   if (!textEditor.hidden) styleTextEditor();
 }, { passive: false });
 
@@ -1513,6 +1712,7 @@ async function aiRemoveBackground() {
   if (!l) return;
   await withBusy("Quitando fondo…", async (progress) => {
     await removeBackground(l, progress);
+    l.paths = undefined;
     commit("IA: Quitar fondo");
   });
 }
@@ -1541,6 +1741,7 @@ async function aiDepthBlur() {
   if (!l) return;
   await withBusy("Calculando profundidad…", async (progress) => {
     await depthBlur(l, Number(depthStrength.value), depthFocusAuto ? null : Number(depthFocus.value) / 100, progress);
+    l.paths = undefined;
     commit("IA: Desenfoque de profundidad");
   });
 }
@@ -1669,7 +1870,12 @@ const COMMANDS: Record<string, () => void> = {
   "export-png": () => exportImage("png"),
   "export-jpg": () => exportImage("jpg"),
   "export-webp": () => exportImage("webp"),
-  undo: () => { if (doc && doc.historyIndex > 0) { doc.undo(); afterHistoryJump("Deshacer"); } },
+  undo: () => {
+    if (penConsumeUndo()) return;
+    if (doc && doc.historyIndex > 0) { doc.undo(); afterHistoryJump("Deshacer"); }
+  },
+  "pen-close": () => penClose(),
+  "pen-delete": () => { if (!penDeleteSelection()) toast("No hay un punto de la pluma que quitar"); },
   redo: () => { if (doc && doc.historyIndex < doc.history.length - 1) { doc.redo(); afterHistoryJump("Rehacer"); } },
   "select-all": () => { const d = requireDoc(); if (d) { d.selection = { x: 0, y: 0, w: d.width, h: d.height }; drawOverlay(); } },
   deselect: () => { if (doc) { doc.selection = null; drawOverlay(); } },
@@ -1739,6 +1945,10 @@ function runCommand(name: string) {
     if (name === "undo") return cancelTransform();
     if (!name.startsWith("transform") && !name.startsWith("zoom") && name !== "help") applyTransform();
   }
+  if (
+    penIsBuilding() && name !== "undo" && name !== "redo" &&
+    !name.startsWith("pen-") && !name.startsWith("zoom") && name !== "help"
+  ) penFinish(true);
   fn();
 }
 
@@ -1791,6 +2001,13 @@ window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") return cancelTransform();
   }
   if (e.key === "?") return runCommand("help");
+  if (tool === "pen" && !mod) {
+    if (e.key === "Enter") { e.preventDefault(); penFinish(true); return; }
+    if (e.key === "Escape") { e.preventDefault(); penCancel(); return; }
+    if (e.key === "Delete" || e.key === "Backspace") {
+      if (penDeleteSelection()) { e.preventDefault(); return; }
+    }
+  }
 
   if (mod) {
     const map: Record<string, string> = {
@@ -1804,7 +2021,7 @@ window.addEventListener("keydown", (e) => {
   if (e.altKey && k === "n") { e.preventDefault(); return runCommand("new"); }
 
   // 1…9, 0 = opacidad (del pincel o de la capa), como en Photoshop
-  if (/^[0-9]$/.test(e.key) && doc) {
+  if (/^[0-9]$/.test(e.key) && doc && tool !== "pen") {
     const v = e.key === "0" ? 100 : Number(e.key) * 10;
     if (["brush", "eraser", "clone", "fill"].includes(tool)) {
       opts.opacity = v;
@@ -1824,8 +2041,12 @@ window.addEventListener("keydown", (e) => {
   switch (e.key) {
     case "x": case "X": setColors(secondary, primary); break;
     case "d": case "D": setColors("#000000", "#ffffff"); break;
-    case "[": opts.size = Math.max(1, Math.round(opts.size / 1.15)); renderOptions(); drawOverlay(); break;
-    case "]": opts.size = Math.min(500, Math.round(opts.size * 1.15) + 1); renderOptions(); drawOverlay(); break;
+    case "[":
+      if (tool === "pen") { opts.penWidth = Math.max(1, Math.round(opts.penWidth / 1.15)); renderOptions(); penApplyStyle(true); break; }
+      opts.size = Math.max(1, Math.round(opts.size / 1.15)); renderOptions(); drawOverlay(); break;
+    case "]":
+      if (tool === "pen") { opts.penWidth = Math.min(200, Math.round(opts.penWidth * 1.15) + 1); renderOptions(); penApplyStyle(true); break; }
+      opts.size = Math.min(500, Math.round(opts.size * 1.15) + 1); renderOptions(); drawOverlay(); break;
     case "Enter": if (tool === "crop") runCommand("crop-apply"); break;
     case "Escape": cropRect = null; if (doc) doc.selection = null; drawOverlay(); break;
     case "Delete": case "Backspace": if (doc?.selection) { e.preventDefault(); runCommand("clear-selection"); } break;
@@ -1880,7 +2101,7 @@ const collabHost: CollabHost = {
       remoteRenderTimer = window.setTimeout(() => requestRender(), 300);
     }
   },
-  isEditing: () => !!stroke || !!drag || !!transform,
+  isEditing: () => !!stroke || !!drag || !!transform || penBusy(),
   peersChanged() {
     renderAvatars();
     drawOverlay();
@@ -2034,6 +2255,29 @@ $("#share-leave").onclick = () => {
 
 // ---------------------------------------------------------------------------
 // Inicio
+
+initPen({
+  getDoc: () => doc,
+  getZoom: () => zoom,
+  getStyle: () => ({ stroke: primary, width: opts.penWidth, fill: opts.penFill ? secondary : null }),
+  toScreen,
+  render: (fast) => requestRender(!!fast),
+  overlay: () => drawOverlay(),
+  refreshLayers: () => { renderLayers(); syncLayerProps(); },
+  commit: (label) => commit(label),
+  touch: () => scheduleAutosave(),
+  toast,
+  syncStyle: (s) => {
+    const sameFill = (s.fill == null) === !opts.penFill && (s.fill == null || s.fill === secondary);
+    if (s.stroke === primary && s.width === opts.penWidth && sameFill) return;
+    opts.penWidth = Math.max(1, Math.round(s.width));
+    opts.penFill = s.fill != null;
+    primary = s.stroke;
+    if (s.fill) secondary = s.fill;
+    renderToolbar();
+    if (tool === "pen") renderOptions();
+  },
+});
 
 new ResizeObserver(() => resizeOverlay()).observe(viewport);
 renderToolbar();

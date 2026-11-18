@@ -200,6 +200,7 @@
     <footer class="statusbar">
       <span id="st-size">—</span>
       <span id="st-pos"></span>
+      <span id="st-pen" hidden></span>
       <span id="st-collab" class="st-collab" hidden></span>
       <span class="grow" id="st-msg"></span>
       <button class="zoom-val compare-btn" id="compare-btn" title="Mantén presionado para ver el original (tecla \ o <)">◐ Antes / después</button>
@@ -231,7 +232,7 @@
           <section>
             <h3>Herramientas</h3>
             <p><kbd>V</kbd> Mover</p><p><kbd>M</kbd> Marco</p><p><kbd>C</kbd> Recortar</p><p><kbd>B</kbd> Pincel</p>
-            <p><kbd>E</kbd> Borrador</p><p><kbd>S</kbd> Tampón (⌥ clic = origen)</p><p><kbd>G</kbd> Bote de pintura</p>
+            <p><kbd>P</kbd> Pluma</p><p><kbd>E</kbd> Borrador</p><p><kbd>S</kbd> Tampón (⌥ clic = origen)</p><p><kbd>G</kbd> Bote de pintura</p>
             <p><kbd>T</kbd> Texto</p><p><kbd>I</kbd> Cuentagotas</p><p><kbd>H</kbd> / <kbd>Espacio</kbd> Mano</p>
           </section>
           <section>
@@ -247,6 +248,15 @@
             <p><kbd>⌘1</kbd> Zoom 100%</p><p><kbd>⌘+</kbd> <kbd>⌘−</kbd> Zoom</p><p><kbd>⌘ + rueda</kbd> Zoom al cursor</p>
             <p><kbd>⌘O</kbd> Abrir</p><p><kbd>⌘S</kbd> Exportar PNG</p><p><kbd>⇧⌘S</kbd> Guardar proyecto</p>
             <p><kbd>Enter</kbd> / <kbd>Esc</kbd> Aplicar / cancelar</p>
+          </section>
+          <section>
+            <h3>Pluma y tableta</h3>
+            <p>Clic: esquina. Arrastrar: curva.</p>
+            <p><kbd>⌥</kbd> rompe el asa · <kbd>⇧</kbd> ajusta a 45°</p>
+            <p>Clic en el primer punto cierra el trazado.</p>
+            <p><kbd>Enter</kbd> confirma · <kbd>Esc</kbd> cancela · <kbd>Supr</kbd> quita el punto</p>
+            <p><kbd>⌘</kbd> arrastrar un segmento mueve todo el trazado.</p>
+            <p>El lápiz de la tableta cambia el grosor. El botón lateral borra y el central desplaza.</p>
           </section>
         </div>
         <div class="row end"><button class="btn primary" value="ok">Entendido</button></div>

@@ -141,7 +141,9 @@ input[type="range"] { accent-color: var(--accent); }
   position: relative; overflow: hidden; min-width: 0;
   background: #0b0c0f radial-gradient(circle at 50% 40%, #16171d 0, #0b0c0f 70%);
   touch-action: none;
+  overscroll-behavior: none;
 }
+#st-pen { color: var(--accent-2); }
 .stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
 .stage canvas {
   display: block;

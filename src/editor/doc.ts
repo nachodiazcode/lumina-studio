@@ -5,6 +5,7 @@ import {
   defaultAdjustments,
   isIdentity,
 } from "./adjustments";
+import { clonePaths, mapPathPoints, type VecPath } from "./paths";
 
 export type BlendMode = GlobalCompositeOperation;
 
@@ -66,6 +67,13 @@ export class Layer {
   adjEnabled = true;
   /** Se incrementa cada vez que cambian los píxeles. */
   version = 0;
+  /**
+   * Trazados de la pluma, en coordenadas de esta capa.
+   * Si está definido, la capa se vuelve a dibujar desde aquí al editarla.
+   * `undefined` quiere decir que los píxeles ya no tienen un trazado editable
+   * (por ejemplo, después de pintar encima con el pincel).
+   */
+  paths?: VecPath[];
 
   private cache: HTMLCanvasElement | null = null;
   private cacheKey = "";
@@ -144,6 +152,7 @@ interface LayerSnapshot {
   adjEnabled: boolean;
   version: number;
   pixels: HTMLCanvasElement;
+  paths?: VecPath[];
 }
 
 export interface Snapshot {
@@ -202,6 +211,7 @@ export class Doc {
   duplicateLayer(layer: Layer) {
     const copy = new Layer(`${layer.name} copia`, cloneCanvas(layer.canvas));
     Object.assign(copy, { x: layer.x, y: layer.y, opacity: layer.opacity, blend: layer.blend, adj: { ...layer.adj }, adjEnabled: layer.adjEnabled });
+    copy.paths = clonePaths(layer.paths);
     return this.addLayer(copy, layer);
   }
 
@@ -283,6 +293,7 @@ export class Doc {
     below.canvas = merged;
     below.x = x0;
     below.y = y0;
+    below.paths = undefined;
     below.touch();
     this.layers.splice(i, 1);
     this.activeId = below.id;
@@ -316,14 +327,18 @@ export class Doc {
     const H = this.height;
     for (const l of this.layers) {
       const src = l.canvas;
-      const out = createCanvas(src.height, src.width);
+      const w = src.width;
+      const h = src.height;
+      if (dir === 1) mapPathPoints(l.paths, (x, y) => ({ x: y, y: w - x }));
+      else mapPathPoints(l.paths, (x, y) => ({ x: h - y, y: x }));
+      const out = createCanvas(h, w);
       const ctx = ctx2d(out);
       ctx.translate(out.width / 2, out.height / 2);
       ctx.rotate((dir * Math.PI) / 2);
       ctx.drawImage(src, -src.width / 2, -src.height / 2);
       const { x, y } = l;
-      if (dir === 1) { l.x = H - (y + src.height); l.y = x; }
-      else { l.x = y; l.y = W - (x + src.width); }
+      if (dir === 1) { l.x = H - (y + h); l.y = x; }
+      else { l.x = y; l.y = W - (x + w); }
       l.canvas = out;
       l.touch();
     }
@@ -334,10 +349,14 @@ export class Doc {
   flip(horizontal: boolean) {
     for (const l of this.layers) {
       const src = l.canvas;
-      const out = createCanvas(src.width, src.height);
+      const w = src.width;
+      const h = src.height;
+      if (horizontal) mapPathPoints(l.paths, (x, y) => ({ x: w - x, y }));
+      else mapPathPoints(l.paths, (x, y) => ({ x, y: h - y }));
+      const out = createCanvas(w, h);
       const ctx = ctx2d(out);
-      if (horizontal) { ctx.translate(src.width, 0); ctx.scale(-1, 1); l.x = this.width - (l.x + src.width); }
-      else { ctx.translate(0, src.height); ctx.scale(1, -1); l.y = this.height - (l.y + src.height); }
+      if (horizontal) { ctx.translate(w, 0); ctx.scale(-1, 1); l.x = this.width - (l.x + w); }
+      else { ctx.translate(0, h); ctx.scale(1, -1); l.y = this.height - (l.y + h); }
       ctx.drawImage(src, 0, 0);
       l.canvas = out;
       l.touch();
@@ -348,6 +367,7 @@ export class Doc {
     const sx = w / this.width;
     const sy = h / this.height;
     for (const l of this.layers) {
+      mapPathPoints(l.paths, (x, y) => ({ x: x * sx, y: y * sy }));
       const out = createCanvas(l.canvas.width * sx, l.canvas.height * sy);
       const ctx = ctx2d(out);
       ctx.imageSmoothingQuality = "high";
@@ -372,6 +392,7 @@ export class Doc {
         id: l.id, uid: l.uid, name: l.name, x: l.x, y: l.y, visible: l.visible, opacity: l.opacity,
         blend: l.blend, adj: { ...l.adj }, adjEnabled: l.adjEnabled, version: l.version,
         pixels: old ? old.pixels : cloneCanvas(l.canvas),
+        paths: clonePaths(l.paths),
       };
     });
     this.history = this.history.slice(0, this.historyIndex + 1);
@@ -390,6 +411,7 @@ export class Doc {
       Object.assign(l, {
         id: s.id, uid: s.uid, x: s.x, y: s.y, visible: s.visible, opacity: s.opacity,
         blend: s.blend, adj: { ...s.adj }, adjEnabled: s.adjEnabled, version: s.version,
+        paths: clonePaths(s.paths),
       });
       return l;
     });
